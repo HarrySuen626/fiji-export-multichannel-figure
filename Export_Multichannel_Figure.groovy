@@ -419,7 +419,7 @@ class FigureExport {
     }
 
     static Path save(Map source, Path destination, String customPrefix, double requestedScale, boolean merge,
-                     String processing = '', boolean includeMip = true, Map layout = null) {
+                     String processing = '', boolean includeMip = true, Map layout = null, List<Integer> selected = null) {
         String prefix = validatePrefix(customPrefix ?: source.prefix)
         def acquisition = FigureSource.acquisition(source)
         def lutNames = FigureSource.lutNames(source.channels)
@@ -430,9 +430,9 @@ class FigureExport {
         Path png = destination.resolve(id + '.png')
         Path txt = destination.resolve(id + '.txt')
         try {
-            BufferedImage figure = render(source, acquisition, id, scale, merge, lutNames, processing, includeMip, layout)
+            BufferedImage figure = render(source, acquisition, id, scale, merge, lutNames, processing, includeMip, layout, selected)
             if (!ImageIO.write(figure, 'png', png.toFile())) throw new IOException('No PNG writer is available.')
-            Files.write(txt, describe(source, acquisition, id, scale, merge, lutNames, processing, includeMip, layout)
+            Files.write(txt, describe(source, acquisition, id, scale, merge, lutNames, processing, includeMip, layout, selected)
                 .getBytes(StandardCharsets.UTF_8))
             return png
         } catch (Exception ex) {
@@ -525,7 +525,7 @@ class FigureExport {
     }
 
     static BufferedImage render(Map source, Map settings, String id, double scale, boolean merge,
-                                List<String> lutNames, String processing, boolean includeMip = true, Map layout = null) {
+                                List<String> lutNames, String processing, boolean includeMip = true, Map layout = null, List<Integer> selected = null) {
         Rectangle roi = source.area
         int count = source.channels.size()
         merge = merge && count > 1
@@ -562,7 +562,7 @@ class FigureExport {
         def displayLines
         try {
             infoLines = info.collectMany { wrap(measure, infoFont, it, width - 2 * margin) }
-            def names = settings.channels.collect { it.join('  ·  ') } + (merge ? ['Merge · all channels'] : [])
+            def names = settings.channels.collect { it.join('  ·  ') } + (merge ? ['Merge · ' + MergeChoice.label(selected, count)] : [])
             groupLines = names.collect { wrap(measure, rowFont, it, captionWidth) }
             displayLines = source.channels.withIndex().collect { channel, int i ->
                 String text = "${displayRange(channel)}  ·  LUT ${lutNames[i]}"
@@ -622,7 +622,7 @@ class FigureExport {
                 def panels
                 if (group < count) {
                     panels = channel(source, group, w, h, includeMip)
-                    if (merge) {
+                    if (merge && (selected == null || selected.contains(group + 1))) {
                         for (int variant = 0; variant < variants; variant++) {
                             FigurePixels.add(merged[variant], panels[variant].getRGB(0, 0, w, h, null, 0, w))
                         }
@@ -736,7 +736,7 @@ class FigureExport {
     }
 
     static String describe(Map source, Map settings, String id, double scale, boolean merge,
-                           List<String> lutNames, String processing, boolean includeMip = true, Map layout = null) {
+                           List<String> lutNames, String processing, boolean includeMip = true, Map layout = null, List<Integer> selected = null) {
         Rectangle roi = source.area
         def lines = [
             "Figure ID: ${id}", "Source: ${source.sourcePath}", "Window title: ${source.title}",
@@ -749,7 +749,7 @@ class FigureExport {
             "Fiji storage: ${source.bitDepth}-bit",
             settings.usedOme ? "OME acquisition: ${header(source, settings)[1]}" :
                 'OME acquisition metadata unavailable for this series.',
-            "Merge: ${merge && source.channels.size() > 1 ? 'additive display colors of all channels' : 'omitted'}"
+            "Merge: ${merge && source.channels.size() > 1 ? 'additive display colors of ' + MergeChoice.label(selected, source.channels.size()) : 'omitted'}"
         ]
         if (layout != null) {
             def names = FigureLayout.panelNames(source.channels.size(), merge, includeMip)
@@ -897,6 +897,261 @@ class FigureLayoutEditor {
     }
 }
 
+class MergeChoice {
+    static String label(List selected, int count) {
+        selected == null || selected.size() == count ? 'all channels' :
+            selected.collect { 'C' + it }.join(' + ')
+    }
+
+    static List<Integer> load(int count) {
+        String value = Prefs.get('multichannel.figure.mergeIds.' + count, '')
+        def ids = value.tokenize(',')
+        (1..count).findAll { !value || ids.contains(it.toString()) }
+    }
+
+    static String choose(Window parent, int count) {
+        def current = load(count)
+        def panel = new JPanel(new GridLayout(0, 1))
+        def boxes = (1..count).collect { int id ->
+            def box = new JCheckBox('C' + id, current.contains(id))
+            panel.add(box)
+            box
+        }
+        def scroll = new JScrollPane(panel)
+        scroll.preferredSize = new Dimension(300, Math.min(300, count * 32 + 12))
+        def all = new JButton('Select all')
+        all.addActionListener { boxes.each { it.selected = true } }
+        Object[] controls = ['Only checked channels contribute to Merge.', 'All individual panels are retained.', scroll, all]
+        while (JOptionPane.showConfirmDialog(parent, controls, 'Merge channels',
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION) {
+            def ids = (1..count).findAll { boxes[it - 1].selected }
+            if (ids) {
+                Prefs.set('multichannel.figure.mergeIds.' + count, ids.join(','))
+                return label(ids, count)
+            }
+            JOptionPane.showMessageDialog(parent, 'Select at least one channel or turn off Include merge.')
+        }
+        return null
+    }
+}
+
+class MovieFrames extends ij.VirtualStack {
+    private Map src, spec
+    private int frameWidth, frameHeight
+
+    static BufferedImage footer(Map source, Map spec, List names, int width) {
+        def font = new Font('SansSerif', Font.PLAIN, 18)
+        if (spec.processing && font.canDisplayUpTo(spec.processing as String) >= 0)
+            font = new Font('Microsoft YaHei UI', Font.PLAIN, 18)
+        def measure = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB).createGraphics()
+        def rows = []
+        try {
+            spec.ids.each { int c ->
+                def ch = source.channels[c-1]
+                String label = "C${c}  ·  ${FigureExport.displayRange(ch)}  ·  LUT ${names[c-1]}"
+                FigureExport.wrap(measure, font, label, width-106).eachWithIndex { text, i ->
+                    rows << [text:text, x:94, colors:i == 0 ? ch.colors : null]
+                }
+            }
+            if (spec.processing) FigureExport.wrap(measure, font, 'Processing: ' + spec.processing, width-26).each {
+                rows << [text:it, x:13]
+            }
+        } finally { measure.dispose() }
+        def band = new BufferedImage(width, 16 + rows.size()*28, BufferedImage.TYPE_INT_RGB)
+        def g = band.createGraphics()
+        try {
+            g.color = new Color(246,248,250)
+            g.fillRect(0,0,width,band.height)
+            g.font = font
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            rows.eachWithIndex { row, i ->
+                if (row.colors) FigureExport.lutSwatch(g, row.colors as int[], 13, 15+i*28)
+                g.color = new Color(21,34,50)
+                g.drawString(row.text as String, row.x as int, 28+i*28)
+            }
+        } finally { g.dispose() }
+        band
+    }
+
+    static String metadata(Map src, Map spec, List names, Double scale, int w, int h) {
+        Rectangle r = src.area
+        def lines = ["Source: ${src.sourcePath}", "Series: ${src.series ?: 'not recorded'}",
+            "Z: ${spec.axis == 'Z' ? spec.first + '-' + spec.last : src.z}/${src.nz}",
+            "T: ${spec.axis == 'T' ? spec.first + '-' + spec.last : src.t}/${src.nt}",
+            "Playback: ${spec.axis}, ${spec.fps} FPS, ${spec.last-spec.first+1} frames, MJPEG quality 95",
+            "ROI (zero-based x,y,width,height): ${r.@x}, ${r.@y}, ${r.@width}, ${r.@height}",
+            "Rendered image: ${w} x ${h} px (bilinear if resized)",
+            "Scale bar: ${scale == null ? 'uncalibrated' : scale + ' µm'}",
+            "Projection: off", "Merge: ${spec.ids.size()>1 ? 'additive' : 'off'}",
+            "Fiji storage: ${src.bitDepth}-bit"]
+        spec.ids.each { int c ->
+            def ch = src.channels[c-1]
+            lines << "C${c} | ${FigureExport.displayRange(ch)} | LUT ${names[c-1]}"
+            if (names[c-1] == 'Custom') lines << 'LUT RGB: ' + ch.colors.collect {
+                String.format(Locale.ROOT, '%06X', it)
+            }.join(' ')
+        }
+        lines << "Processing (user entry): ${spec.processing ?: 'not recorded'}"
+        lines.join('\n') + '\n'
+    }
+
+    static BufferedImage fileBand(List lines, int width) {
+        def font = new Font('SansSerif', Font.PLAIN, 17)
+        if (font.canDisplayUpTo(lines.join(' ')) >= 0)
+            font = new Font('Microsoft YaHei UI', Font.PLAIN, 17)
+        def measure = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB).createGraphics()
+        def rows = []
+        try {
+            lines.eachWithIndex { line, index ->
+                Font style = index == 0 ? font.deriveFont(Font.BOLD, 20f) : font
+                FigureExport.wrap(measure, style, line.toString(), width-26).each {
+                    rows << [text:it, font:style]
+                }
+            }
+        } finally { measure.dispose() }
+        def band = new BufferedImage(width, 16 + rows.size()*26, BufferedImage.TYPE_INT_RGB)
+        def g = band.createGraphics()
+        try {
+            g.color = new Color(246,248,250)
+            g.fillRect(0,0,width,band.height)
+            g.color = new Color(21,34,50)
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            rows.eachWithIndex { row, i ->
+                g.font = row.font
+                g.drawString(row.text as String, 13, 28+i*26)
+            }
+        } finally { g.dispose() }
+        band
+    }
+
+    MovieFrames(Map source, Map options, int w, int h) {
+        super(options.footer.width as int, h + 92 + options.footer.height + options.top.height, options.last - options.first + 1, '24-bit')
+        src = source
+        spec = options
+        frameWidth = w
+        frameHeight = h
+    }
+
+    @Override
+    ImageProcessor getProcessor(int n) {
+        int pos = spec.first + n - 1
+        Map view = src + [(spec.axis == 'Z' ? 'z' : 't'): pos]
+        int w = frameWidth, h = frameHeight
+        int[] rgb = new int[w * h]
+        for (int c : spec.ids) {
+            def tile = FigureExport.channel(view, c - 1, w, h, false)[0]
+            FigurePixels.add(rgb, tile.getRGB(0, 0, w, h, null, 0, w))
+        }
+        def tile = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        tile.setRGB(0, 0, w, h, rgb, 0, w)
+        def page = new BufferedImage(getWidth(), getHeight(), BufferedImage.TYPE_INT_RGB)
+        def g = page.createGraphics()
+        try {
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            g.drawImage(spec.top as BufferedImage, 0, 0, null)
+            g.translate(0, spec.top.height as int)
+            String label = "Z ${view.z}/${view.nz}    T ${view.t}/${view.nt}    " + spec.ids.collect { 'C' + it }.join('+')
+            int size = 19
+            while (size > 9 && g.getFontMetrics(new Font('SansSerif', Font.BOLD, size)).stringWidth(label) > getWidth()-26) size--
+
+            if (spec.scale == null) {
+                g.color = new Color(235,240,245)
+                g.fillRect(0,0,getWidth(),getHeight())
+                g.color = new Color(21,34,50)
+                g.font = new Font('SansSerif', Font.BOLD, size)
+                g.drawString(label, 13, 29)
+                g.drawImage(tile, (getWidth()-w).intdiv(2), 44, null)
+                g.drawString('Uncalibrated', 13, h+76)
+            } else FigureExport.panel(g, tile, 0, 0, getWidth(), 44, 48, label,
+                new Font('SansSerif', Font.BOLD, size), spec.pixels as double, spec.scale as double)
+            g.drawImage(spec.footer as BufferedImage, 0, h+92, null)
+        } finally { g.dispose() }
+        return new ij.process.ColorProcessor(page)
+    }
+
+    static Map choose(Window parent, Map src, List ids, boolean merge) {
+        if (src.nz < 2 && src.nt < 2) throw new IllegalArgumentException('Video requires multiple Z slices or time points.')
+        def axes = ['Z','T'].findAll { it == 'Z' ? src.nz > 1 : src.nt > 1 }
+        def axis = new JComboBox(axes as String[])
+        def first = new JSpinner()
+        def last = new JSpinner()
+        def fixed = new JLabel()
+        def reset = {
+            boolean z = axis.selectedItem == 'Z'
+            int limit = z ? src.nz : src.nt
+            first.model = new SpinnerNumberModel(1, 1, limit, 1)
+            last.model = new SpinnerNumberModel(limit, 1, limit, 1)
+            fixed.text = z ? "Fixed T = ${src.t}" : "Fixed Z = ${src.z}"
+        }
+        reset()
+        axis.addActionListener { reset() }
+        def fps = new JSpinner(new SpinnerNumberModel(5, 1, 120, 1))
+        def names = (1..src.channels.size()).collect { 'C' + it }
+        def choices = new JComboBox((['Merge: ' + ids.collect { 'C'+it }.join('+')] + names) as String[])
+        choices.selectedIndex = merge && names.size() > 1 ? 0 : src.image.getC()
+        Object[] fields = ['Play axis', axis, fixed, 'First frame (inclusive)', first,
+            'Last frame (inclusive)', last, 'Playback FPS', fps, 'Video channels', choices,
+            'AVI (MJPEG) · current ROI · no projection']
+        while (JOptionPane.showConfirmDialog(parent, fields, 'Export video', JOptionPane.OK_CANCEL_OPTION,
+                JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION) {
+            try {
+                [first,last,fps].each { it.commitEdit() }
+                if (first.value < last.value) return [axis:axis.selectedItem, first:first.value,
+                    last:last.value, fps:fps.value, ids:choices.selectedIndex ? [choices.selectedIndex] : ids]
+            } catch (java.text.ParseException ignored) { /* show range warning below */ }
+            JOptionPane.showMessageDialog(parent, 'Enter valid values and select at least two frames in ascending order.')
+        }
+        null
+    }
+
+    static Path save(Map src, Path dir, String prefix, double requested, Map spec) {
+        int max = spec.axis == 'Z' ? src.nz : src.nt
+        if (!(spec.axis in ['Z','T']) || spec.first < 1 || spec.last > max || spec.first >= spec.last ||
+            spec.fps < 1 || spec.fps > 120 || !spec.ids || spec.ids.any { it < 1 || it > src.channels.size() })
+            throw new IllegalArgumentException('Invalid video range, channels or FPS.')
+        Rectangle area = src.area
+        Double scale = src.xUm == null && requested == 0 ? null : FigureExport.scaleLength(area.@width, src.xUm as Double, requested)
+        double ratio = Math.min(1d, 1600d / Math.max(area.@width, area.@height))
+        int w = Math.max(2, 2 * (int)Math.round(area.@width * ratio / 2))
+        int h = Math.max(2, 2 * (int)Math.round(area.@height * ratio / 2))
+        def names = FigureSource.lutNames(src.channels)
+        def band = footer(src, spec, names, Math.max(512,w))
+        def details = metadata(src, spec, names, scale, w, h)
+        def acquisition = FigureSource.acquisition(src)
+        def info = FigureExport.header(src + [nt:1], acquisition)
+        details = "File: ${src.file}\nWindow: ${src.title}\n" + info.drop(1).join('\n') + '\n' + details
+        Files.createDirectories(dir)
+        String fixed = spec.axis == 'Z' ? "T${src.t}" : "Z${src.z}"
+        String base = FigureExport.validatePrefix(prefix ?: src.prefix) +
+            "-${spec.axis}${spec.first}-${spec.last}-${fixed}"
+        Path tmp = Files.createTempFile(dir, 'movie-', '.avi')
+        try {
+            int i = 1
+            while (true) {
+                String id = base + '-' + i++
+                Path out = dir.resolve(id + '.avi')
+                Path txt = dir.resolve(id + '.txt')
+                if (Files.exists(out)) continue
+                try { Files.createFile(txt) }
+                catch (FileAlreadyExistsException ignored) { continue }
+                try {
+                    def top = fileBand([id] + info, band.width)
+                    def frames = new MovieFrames(src, spec + [top:top, footer:band, scale:scale, pixels:scale == null ? 0d : scale / src.xUm * w / area.@width], w, h)
+                    def movie = new ImagePlus('Video', frames)
+                    movie.calibration.fps = spec.fps
+                    movie.calibration.frameInterval = 1d / spec.fps
+                    new ij.plugin.filter.AVI_Writer().writeImage(movie, tmp.toString(), ij.plugin.filter.AVI_Writer.JPEG_COMPRESSION, 95)
+                    Files.write(txt, ("Video ID: " + id + '\n' + details).getBytes(StandardCharsets.UTF_8))
+                    return Files.move(tmp, out)
+                } catch (Exception ex) {
+                    Files.deleteIfExists(txt)
+                    if (!(ex instanceof FileAlreadyExistsException)) throw ex
+                }
+            }
+        } finally { Files.deleteIfExists(tmp) }
+    }
+}
+
 class FigurePanel {
     static final String NAME = 'fiji.multichannel.figure'
     static final String PREF = 'multichannel.figure'
@@ -931,7 +1186,9 @@ class FigurePanel {
         def exportPreset = new JButton('Export preset…')
         exportPreset.toolTipText = 'Save the active display preset as a reusable JSON file.'
         def presetLabel = new JLabel()
+        def chooseMerge = new JButton('Merge channels…')
         def layoutButton = new JButton('Layout…')
+        def video = new JButton('Export video…')
         def export = new JButton('Export current view')
         def status = new JLabel('Select a stack and Z in Fiji. A rectangle crops the field.')
 
@@ -956,7 +1213,7 @@ class FigurePanel {
         content.add(line(new JLabel('Processing notes'), processing))
         content.add(line(savePreset, applyPreset, importPreset, exportPreset))
         content.add(line(presetLabel))
-        content.add(line(layoutButton, export))
+        content.add(line(chooseMerge, layoutButton, video, export))
         content.add(line(status))
         dialog.contentPane.add(content, BorderLayout.CENTER)
         dialog.rootPane.defaultButton = export
@@ -1028,6 +1285,18 @@ class FigurePanel {
             chooser.fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
             if (chooser.showOpenDialog(dialog) == JFileChooser.APPROVE_OPTION) output.text = chooser.selectedFile.path
         }
+        chooseMerge.addActionListener {
+            int count = WindowManager.getCurrentImage()?.nChannels ?: 0
+            if (count < 2) {
+                JOptionPane.showMessageDialog(dialog, 'Select a multichannel image first.')
+                return
+            }
+            String choice = MergeChoice.choose(dialog, count)
+            if (choice) {
+                merge.selected = true
+                status.text = "Merge ($count ch): $choice"
+            }
+        }
         layoutButton.addActionListener {
             ImagePlus image = WindowManager.getCurrentImage()
             if (image == null) {
@@ -1047,7 +1316,8 @@ class FigurePanel {
                 status.text = standard ? 'Default layout selected.' : "Layout saved · ${chosen.columns} columns"
             }
         }
-        export.addActionListener {
+        def startExport = { boolean isVideo ->
+            Map movieSpec = null
             Path destination
             Map source
             double bar
@@ -1058,6 +1328,10 @@ class FigurePanel {
                 bar = scale.text.trim().toDouble()
                 destination = new File(output.text.trim()).absoluteFile.toPath().normalize()
                 if (prefix.text.trim()) FigureExport.validatePrefix(prefix.text.trim())
+                if (isVideo) {
+                    movieSpec = MovieFrames.choose(dialog, source, MergeChoice.load(source.channels.size()), merge.selected)
+                    if (!movieSpec) return
+                }
             } catch (IllegalArgumentException ex) {
                 status.text = 'Check the current view or export settings.'
                 JOptionPane.showMessageDialog(dialog, ex.message, 'Export Multichannel Figure', JOptionPane.WARNING_MESSAGE)
@@ -1067,21 +1341,23 @@ class FigurePanel {
             String processingNotes = processing.text.trim()
             boolean includeMerge = merge.selected
             boolean includeMip = mip.selected
+            def mergeIds = MergeChoice.load(source.channels.size())
             Map layout = FigureLayout.load(source.channels.size(), includeMerge, includeMip)
-            def settingsControls = [export, browse, output, prefix, scale, merge, mip, processing, savePreset, importPreset,
-                                    layoutButton]
+            def settingsControls = [video, export, browse, output, prefix, scale, merge, mip, processing, savePreset, importPreset,
+                                    chooseMerge, layoutButton]
             settingsControls.each { it.enabled = false }
             applyPreset.enabled = false
             exportPreset.enabled = false
-            status.text = "Exporting Z ${source.z}/${source.nz}…"
+            status.text = isVideo ? "Exporting video…" : "Exporting Z ${source.z}/${source.nz}…"
             def worker = new SwingWorker<Path, Void>() {
                 @Override
                 protected Path doInBackground() {
                     def image = source.image as ImagePlus
                     if (!image.lockSilently()) throw new IllegalStateException('This image is busy. Retry when Fiji finishes.')
                     try {
+                        if (isVideo) return MovieFrames.save(source, destination, requestedPrefix, bar, movieSpec + [processing:processingNotes])
                         return FigureExport.save(source, destination, requestedPrefix, bar, includeMerge, processingNotes,
-                            includeMip, layout)
+                            includeMip, layout, mergeIds)
                     } finally {
                         image.unlock()
                     }
@@ -1096,7 +1372,7 @@ class FigurePanel {
                         Path png = get()
                         status.text = "Saved ${png.fileName}"
                         status.toolTipText = png.toString()
-                        processing.text = ''
+                        if (!isVideo) processing.text = ''
                         IJ.showStatus(status.text)
                         Prefs.set(PREF + '.directory', destination.toString())
                         Prefs.set(PREF + '.scale', scale.text.trim())
@@ -1112,6 +1388,8 @@ class FigurePanel {
             }
             worker.execute()
         }
+        video.addActionListener { startExport(true) }
+        export.addActionListener { startExport(false) }
         dialog.visible = true
     }
 

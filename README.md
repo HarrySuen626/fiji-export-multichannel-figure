@@ -17,6 +17,18 @@ Export the selected Z plane or rectangular ROI as a labeled multichannel PNG wit
 3. 在 Fiji 主窗口右下角的 **Click here to search** 输入 `Export Multichannel Figure`，选中结果后点 **Run**。也可以从 **Plugins → Export Multichannel Figure** 打开。面板可以开着，切换视野、修改矩形或调好 Z 后，点 **Export current view**。勾选 **Include MIP** 时，左列是各通道共同选中的 Z 层，右列是同一视野和时间点的全栈最大强度投影。取消 **Include MIP** 时，图页只排当前 Z 层。两种模式都用各通道当前的 Fiji 显示范围和 LUT，**Include merge** 单独控制合并图。
 4. 各通道标题下方会直接印出 **Display Min、Max、LUT** 和色带。有矩形裁剪时，图页顶部还会显示 ROI 左上角坐标和尺寸，坐标从 0 开始。若在 Fiji 手动做了扣背景或去噪，可以在 **Processing notes** 填写操作和参数，例如 `Rolling ball 50 px`。填写后会印在图页顶部，同时写入 TXT。成功导出后备注框自动清空。
 
+## 导出视频
+
+在原始 Hyperstack 上选好 ROI、Z 和 T。点 **Export video…**，选择 Z（固定当前 T）或 T（固定当前 Z），输入起止序号（从 1 开始，包含首尾，至少两帧）、播放 FPS（1–120，默认 5）和单通道或 Merge。Merge 使用 **Merge channels…** 的选择。只有一个可播放维度时只列出该维度。
+
+点 OK 后在 Save to 目录生成带序号的 MJPEG AVI。每帧使用当前 LUT 和显示范围，标注 Z、T、通道和比例尺。无标定时 Scale bar 填 0，显示 Uncalibrated。画面长边最多 1600 px（不计标注），不做 MIP 或多格排版。播放 FPS 与采集时间间隔相互独立。视频有损压缩，仅用于展示。
+
+每帧顶部显示视频编号、源文件名、原图尺寸、可读取的 Series 和成像参数，裁剪时标出 ROI。完整路径仅写入 TXT。每帧下方显示参与视频的各通道色带、Display Min、Max、LUT 和手填的 Processing notes。导出视频后备注保留，换图时请核对。插件不自动追踪扣背景或滤波历史。AVI 旁的同名 TXT 另记源路径、Z/T 范围、帧率、ROI、缩放尺寸、比例尺、位深和自定义 LUT 的 RGB 表。
+
+## 选择合并通道
+
+点击 **Merge channels…**，勾选需要叠加的通道，按 **OK** 自动开启 **Include merge**。例如只勾 C2 和 C3，单通道图全部保留，Z 与 MIP 的合并图都只叠加 C2 和 C3。图注和 TXT 记录选择。**Select all** 恢复全部。选择按通道总数在本机记忆，通道顺序改变时请重新核对。显示预设 JSON 不包含合并选择。
+
 ## 自定义排版
 
 - 选中目标图，在出图面板点击 **Layout…**。设置 **Columns**，用 **Move earlier** 或 **Move later** 调整左侧列表顺序，右侧预览会同步显示。**Insert blank** 在选中位置前插入空位。点 **Use layout** 保存，再照常导出。
