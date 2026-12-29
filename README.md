@@ -25,15 +25,17 @@ Export the selected Z plane or rectangular ROI as a labeled multichannel PNG wit
 
 每帧顶部显示视频编号、源文件名、原图尺寸、可读取的 Series 和成像参数，裁剪时标出 ROI。完整路径仅写入 TXT。每帧下方显示参与视频的各通道色带、Display Min、Max、LUT 和手填的 Processing notes。导出视频后备注保留，换图时请核对。插件不自动追踪扣背景或滤波历史。AVI 旁的同名 TXT 另记源路径、Z/T 范围、帧率、ROI、缩放尺寸、比例尺、位深和自定义 LUT 的 RGB 表。
 
-## 选择合并通道
+## 选择多组叠加通道
 
-点击 **Merge channels…**，勾选需要叠加的通道，按 **OK** 自动开启 **Include merge**。例如只勾 C2 和 C3，单通道图全部保留，Z 与 MIP 的合并图都只叠加 C2 和 C3。图注和 TXT 记录选择。**Select all** 恢复全部。选择按通道总数在本机记忆，通道顺序改变时请重新核对。显示预设 JSON 不包含合并选择。
+点击 **Merge channels…**，每行勾选一组通道。点 **Add merge** 增加组合，例如第一行 C1+C2，第二行 C2+C3，第三行 C1+C2+C3。每行至少勾选一个通道，组合不能重复。**All** 全选本行，**Remove** 删除本行，**Reset to all channels** 恢复为一组全部通道。点 **OK** 保存并开启 **Include merge**。
+
+**Export current view** 在同一张 PNG 保留全部单通道图和每组加色叠加结果。开启 MIP 后每组也生成投影。图注和 TXT 按顺序记录组合。**Layout…** 可分别移动每一组。视频在 **Video channels** 每次选一组或一个单通道。组合按通道总数保存在本机，显示预设 JSON 不含组合。换图时请核对通道顺序。
 
 ## 自定义排版
 
 - 选中目标图，在出图面板点击 **Layout…**。设置 **Columns**，用 **Move earlier** 或 **Move later** 调整左侧列表顺序，右侧预览会同步显示。**Insert blank** 在选中位置前插入空位。点 **Use layout** 保存，再照常导出。
 - 例如，4 通道图加合并图时，取消 **Include MIP**，设置 3 列并在 C4 前插入一个空位。第一排就是 C1、C2、C3，第二排是空位、C4、Merge。文件名和成像参数位于整张图页顶部。
-- 同样的通道数及 MIP、Merge 选项会复用该排版。要恢复默认，点击 **Layout… → Default → Use layout**。
+- 同样的通道数、启用的合并组数及 MIP、Merge 选项会复用该排版。要恢复默认，点击 **Layout… → Default → Use layout**。
 
 ## 在不同视野复用显示设置
 

@@ -374,9 +374,9 @@ class FigurePixels {
 }
 
 class FigureLayout {
-    static List<String> panelNames(int channels, boolean merge, boolean mip) {
+    static List<String> panelNames(int channels, boolean merge, boolean mip, List sets = null) {
         def groups = (1..channels).collect { "C${it}".toString() }
-        if (merge && channels > 1) groups << 'Merge'
+        if (merge && channels > 1) groups.addAll(sets ? MergeChoice.names(sets, channels) : ['Merge'])
         groups.collectMany { String group -> mip ? ["${group} · Z".toString(), "${group} · MIP".toString()] : [group] }
     }
 
@@ -384,15 +384,16 @@ class FigureLayout {
         [columns: mip ? 2 : 1, cells: (0..<panels).toList()]
     }
 
-    static String preferenceKey(int channels, boolean merge, boolean mip) {
-        "multichannel.figure.layout.${channels}.${merge && channels > 1}.${mip}"
+    static String preferenceKey(int channels, boolean merge, boolean mip, List sets = null) {
+        String suffix = merge && sets?.size() > 1 ? ".groups${sets.size()}" : ''
+        "multichannel.figure.layout.${channels}.${merge && channels > 1}.${mip}${suffix}"
     }
 
-    static Map load(int channels, boolean merge, boolean mip) {
-        String value = Prefs.get(preferenceKey(channels, merge, mip), '')
+    static Map load(int channels, boolean merge, boolean mip, List sets = null) {
+        String value = Prefs.get(preferenceKey(channels, merge, mip, sets), '')
         if (!value) return null
         try {
-            return validate(new JsonSlurper().parseText(value), panelNames(channels, merge, mip).size())
+            return validate(new JsonSlurper().parseText(value), panelNames(channels, merge, mip, sets).size())
         } catch (RuntimeException ex) {
             IJ.log('The saved figure layout could not be loaded. Using the default layout.')
             return null
@@ -419,7 +420,7 @@ class FigureExport {
     }
 
     static Path save(Map source, Path destination, String customPrefix, double requestedScale, boolean merge,
-                     String processing = '', boolean includeMip = true, Map layout = null, List<Integer> selected = null) {
+                     String processing = '', boolean includeMip = true, Map layout = null, List selected = null) {
         String prefix = validatePrefix(customPrefix ?: source.prefix)
         def acquisition = FigureSource.acquisition(source)
         def lutNames = FigureSource.lutNames(source.channels)
@@ -525,11 +526,12 @@ class FigureExport {
     }
 
     static BufferedImage render(Map source, Map settings, String id, double scale, boolean merge,
-                                List<String> lutNames, String processing, boolean includeMip = true, Map layout = null, List<Integer> selected = null) {
+                                List<String> lutNames, String processing, boolean includeMip = true, Map layout = null, List selected = null) {
         Rectangle roi = source.area
         int count = source.channels.size()
         merge = merge && count > 1
-        int groups = count + (merge ? 1 : 0)
+        def sets = merge ? MergeChoice.normalize(selected, count) : []
+        int groups = count + sets.size()
         List<String> labels = ["Z ${source.z}/${source.nz}".toString()]
         if (includeMip) labels << "MIP · Z 1–${source.nz}".toString()
         int variants = labels.size()
@@ -562,13 +564,13 @@ class FigureExport {
         def displayLines
         try {
             infoLines = info.collectMany { wrap(measure, infoFont, it, width - 2 * margin) }
-            def names = settings.channels.collect { it.join('  ·  ') } + (merge ? ['Merge · ' + MergeChoice.label(selected, count)] : [])
+            def names = settings.channels.collect { it.join('  ·  ') } + MergeChoice.names(sets, count)
             groupLines = names.collect { wrap(measure, rowFont, it, captionWidth) }
             displayLines = source.channels.withIndex().collect { channel, int i ->
                 String text = "${displayRange(channel)}  ·  LUT ${lutNames[i]}"
                 wrap(measure, infoFont, text, captionWidth - 81)
             }
-            if (merge) displayLines << []
+            sets.each { displayLines << [] }
         } finally {
             measure.dispose()
         }
@@ -588,7 +590,7 @@ class FigureExport {
         int height = nextTop + margin - rowGap
         def figure = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
         def g = figure.createGraphics()
-        int[][] merged = merge ? new int[variants][w * h] : null
+        int[][][] merged = new int[sets.size()][variants][w * h]
         int[] tileSlots = new int[panelCount]
         double shownBar = scale / (source.xUm as double) * w / roi.@width
         try {
@@ -622,13 +624,14 @@ class FigureExport {
                 def panels
                 if (group < count) {
                     panels = channel(source, group, w, h, includeMip)
-                    if (merge && (selected == null || selected.contains(group + 1))) {
-                        for (int variant = 0; variant < variants; variant++) {
-                            FigurePixels.add(merged[variant], panels[variant].getRGB(0, 0, w, h, null, 0, w))
+                    for (int variant = 0; variant < variants && merge; variant++) {
+                        int[] pixels = panels[variant].getRGB(0, 0, w, h, null, 0, w)
+                        for (int k = 0; k < sets.size(); k++) {
+                            if (sets[k].contains(group + 1)) FigurePixels.add(merged[k][variant], pixels)
                         }
                     }
                 } else {
-                    panels = merged.collect { int[] rgb ->
+                    panels = merged[group-count].collect { int[] rgb ->
                         def tile = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
                         tile.setRGB(0, 0, w, h, rgb, 0, w)
                         tile
@@ -736,8 +739,9 @@ class FigureExport {
     }
 
     static String describe(Map source, Map settings, String id, double scale, boolean merge,
-                           List<String> lutNames, String processing, boolean includeMip = true, Map layout = null, List<Integer> selected = null) {
+                           List<String> lutNames, String processing, boolean includeMip = true, Map layout = null, List selected = null) {
         Rectangle roi = source.area
+        def sets = merge && source.channels.size() > 1 ? MergeChoice.normalize(selected, source.channels.size()) : []
         def lines = [
             "Figure ID: ${id}", "Source: ${source.sourcePath}", "Window title: ${source.title}",
             "Series (1-based): ${source.series ?: 'not recorded'}", "Z: ${source.z}/${source.nz}",
@@ -749,10 +753,10 @@ class FigureExport {
             "Fiji storage: ${source.bitDepth}-bit",
             settings.usedOme ? "OME acquisition: ${header(source, settings)[1]}" :
                 'OME acquisition metadata unavailable for this series.',
-            "Merge: ${merge && source.channels.size() > 1 ? 'additive display colors of ' + MergeChoice.label(selected, source.channels.size()) : 'omitted'}"
+            "Merge: ${sets ? 'additive display colors of ' + sets.collect { MergeChoice.label(it, source.channels.size()) }.join(' | ') : 'omitted'}"
         ]
         if (layout != null) {
-            def names = FigureLayout.panelNames(source.channels.size(), merge, includeMip)
+            def names = FigureLayout.panelNames(source.channels.size(), merge, includeMip, sets)
             lines << "Layout: ${layout.columns} columns"
             layout.cells.collate(layout.columns as int).eachWithIndex { cells, int i ->
                 lines << "Layout row ${i + 1}: ${cells.collect { it < 0 ? 'blank' : names[it] }.join(' | ')}"
@@ -899,7 +903,7 @@ class FigureLayoutEditor {
 
 class MergeChoice {
     static String label(List selected, int count) {
-        selected == null || selected.size() == count ? 'all channels' :
+        selected == null || selected.size() == count ? 'all channels (' + (1..count).collect { 'C' + it }.join(' + ') + ')' :
             selected.collect { 'C' + it }.join(' + ')
     }
 
@@ -909,29 +913,97 @@ class MergeChoice {
         (1..count).findAll { !value || ids.contains(it.toString()) }
     }
 
+    static List normalize(List selected, int count) {
+        if (selected == null) return [(1..count).toList()]
+        def sets = selected && selected[0] instanceof List ? selected : [selected]
+        if (sets.any { ids -> !(ids instanceof List) || !ids ||
+                ids.any { !(it instanceof Integer) || it < 1 || it > count } })
+            throw new IllegalArgumentException('Select at least one channel in each group.')
+        def result = sets.collect { it.unique(false).sort(false) }
+        if (result.unique(false).size() != result.size())
+            throw new IllegalArgumentException('Choose different channels for each group.')
+        result
+    }
+
+    static List names(List sets, int count) {
+        sets.withIndex().collect { ids, i ->
+            (sets.size() > 1 ? "Merge ${i+1} · " : 'Merge · ') + label(ids, count)
+        }
+    }
+
+    static List groups(int count) {
+        String value = Prefs.get('multichannel.figure.mergeGroups.' + count, '')
+        try {
+            return normalize(value ? new JsonSlurper().parseText(value) as List : load(count), count)
+        } catch (RuntimeException ex) {
+            IJ.log('Invalid merge preferences. Using all channels.')
+            return normalize(null, count)
+        }
+    }
+
     static String choose(Window parent, int count) {
-        def current = load(count)
-        def panel = new JPanel(new GridLayout(0, 1))
-        def boxes = (1..count).collect { int id ->
-            def box = new JCheckBox('C' + id, current.contains(id))
-            panel.add(box)
-            box
+        def rows = groups(count)
+        def grid = new JPanel()
+        def scroll = new JScrollPane(grid)
+        scroll.preferredSize = new Dimension(Math.min(790, 250 + count*68), 220)
+        def add = new JButton('Add merge')
+        def reset = new JButton('Reset to all channels')
+        def boxes = []
+        def read = {
+            boxes.collect { row -> (1..count).findAll { row[it-1].selected } }
         }
-        def scroll = new JScrollPane(panel)
-        scroll.preferredSize = new Dimension(300, Math.min(300, count * 32 + 12))
-        def all = new JButton('Select all')
-        all.addActionListener { boxes.each { it.selected = true } }
-        Object[] controls = ['Only checked channels contribute to Merge.', 'All individual panels are retained.', scroll, all]
-        while (JOptionPane.showConfirmDialog(parent, controls, 'Merge channels',
-                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION) {
-            def ids = (1..count).findAll { boxes[it - 1].selected }
-            if (ids) {
-                Prefs.set('multichannel.figure.mergeIds.' + count, ids.join(','))
-                return label(ids, count)
+        Closure rebuild
+        rebuild = {
+            grid.removeAll()
+            boxes.clear()
+            grid.layout = new GridLayout(0, 1, 0, 3)
+            rows.eachWithIndex { ids, i ->
+                def line = new JPanel(new FlowLayout(FlowLayout.LEFT))
+                line.add(new JLabel("Merge ${i+1}"))
+                def checks = (1..count).collect { c ->
+                    def box = new JCheckBox('C'+c, ids.contains(c))
+                    line.add(box)
+                    box
+                }
+                boxes << checks
+                def all = new JButton('All')
+                all.addActionListener { checks.each { it.selected = true } }
+                line.add(all)
+                def remove = new JButton('Remove')
+                remove.enabled = rows.size() > 1
+                remove.addActionListener {
+                    rows = read()
+                    rows.remove(i as int)
+                    rebuild()
+                }
+                line.add(remove)
+                grid.add(line)
             }
-            JOptionPane.showMessageDialog(parent, 'Select at least one channel or turn off Include merge.')
+            grid.revalidate()
+            grid.repaint()
         }
-        return null
+        add.addActionListener {
+            rows = read() + [[]]
+            rebuild()
+            SwingUtilities.invokeLater { scroll.verticalScrollBar.value = scroll.verticalScrollBar.maximum }
+        }
+        reset.addActionListener { rows = normalize(null, count); rebuild() }
+        rebuild()
+        def actions = new JPanel()
+        actions.add(add)
+        actions.add(reset)
+        Object[] fields = ['One row per merge. Individual channels are retained.', scroll, actions]
+        while (JOptionPane.showConfirmDialog(parent, fields, 'Merge channels',
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION) {
+            try {
+                def result = normalize(read(), count)
+                Prefs.set('multichannel.figure.mergeGroups.' + count, JsonOutput.toJson(result))
+                return result.size() == 1 ? label(result[0], count) : "${result.size()} groups"
+            } catch (IllegalArgumentException ex) {
+                JOptionPane.showMessageDialog(parent, ex.message)
+            }
+        }
+        null
     }
 }
 
@@ -1087,8 +1159,10 @@ class MovieFrames extends ij.VirtualStack {
         axis.addActionListener { reset() }
         def fps = new JSpinner(new SpinnerNumberModel(5, 1, 120, 1))
         def names = (1..src.channels.size()).collect { 'C' + it }
-        def choices = new JComboBox((['Merge: ' + ids.collect { 'C'+it }.join('+')] + names) as String[])
-        choices.selectedIndex = merge && names.size() > 1 ? 0 : src.image.getC()
+        def sets = MergeChoice.normalize(ids, src.channels.size())
+        def options = sets + (1..src.channels.size()).collect { [it] }
+        def choices = new JComboBox((MergeChoice.names(sets, src.channels.size()) + names) as String[])
+        choices.selectedIndex = merge && names.size() > 1 ? 0 : sets.size() - 1 + src.image.getC()
         Object[] fields = ['Play axis', axis, fixed, 'First frame (inclusive)', first,
             'Last frame (inclusive)', last, 'Playback FPS', fps, 'Video channels', choices,
             'AVI (MJPEG) · current ROI · no projection']
@@ -1097,7 +1171,7 @@ class MovieFrames extends ij.VirtualStack {
             try {
                 [first,last,fps].each { it.commitEdit() }
                 if (first.value < last.value) return [axis:axis.selectedItem, first:first.value,
-                    last:last.value, fps:fps.value, ids:choices.selectedIndex ? [choices.selectedIndex] : ids]
+                    last:last.value, fps:fps.value, ids:options[choices.selectedIndex]]
             } catch (java.text.ParseException ignored) { /* show range warning below */ }
             JOptionPane.showMessageDialog(parent, 'Enter valid values and select at least two frames in ascending order.')
         }
@@ -1306,11 +1380,12 @@ class FigurePanel {
             }
             boolean includeMerge = merge.selected
             boolean includeMip = mip.selected
-            def names = FigureLayout.panelNames(image.nChannels, includeMerge, includeMip)
-            Map saved = FigureLayout.load(image.nChannels, includeMerge, includeMip)
+            def combos = MergeChoice.groups(image.nChannels)
+            def names = FigureLayout.panelNames(image.nChannels, includeMerge, includeMip, combos)
+            Map saved = FigureLayout.load(image.nChannels, includeMerge, includeMip, combos)
             Map chosen = FigureLayoutEditor.show(dialog, names, includeMip, saved)
             if (chosen != null) {
-                String key = FigureLayout.preferenceKey(image.nChannels, includeMerge, includeMip)
+                String key = FigureLayout.preferenceKey(image.nChannels, includeMerge, includeMip, combos)
                 boolean standard = chosen == FigureLayout.defaults(names.size(), includeMip)
                 Prefs.set(key, standard ? '' : JsonOutput.toJson(chosen))
                 status.text = standard ? 'Default layout selected.' : "Layout saved · ${chosen.columns} columns"
@@ -1329,7 +1404,7 @@ class FigurePanel {
                 destination = new File(output.text.trim()).absoluteFile.toPath().normalize()
                 if (prefix.text.trim()) FigureExport.validatePrefix(prefix.text.trim())
                 if (isVideo) {
-                    movieSpec = MovieFrames.choose(dialog, source, MergeChoice.load(source.channels.size()), merge.selected)
+                    movieSpec = MovieFrames.choose(dialog, source, MergeChoice.groups(source.channels.size()), merge.selected)
                     if (!movieSpec) return
                 }
             } catch (IllegalArgumentException ex) {
@@ -1341,8 +1416,8 @@ class FigurePanel {
             String processingNotes = processing.text.trim()
             boolean includeMerge = merge.selected
             boolean includeMip = mip.selected
-            def mergeIds = MergeChoice.load(source.channels.size())
-            Map layout = FigureLayout.load(source.channels.size(), includeMerge, includeMip)
+            def mergeIds = MergeChoice.groups(source.channels.size())
+            Map layout = FigureLayout.load(source.channels.size(), includeMerge, includeMip, mergeIds)
             def settingsControls = [video, export, browse, output, prefix, scale, merge, mip, processing, savePreset, importPreset,
                                     chooseMerge, layoutButton]
             settingsControls.each { it.enabled = false }
